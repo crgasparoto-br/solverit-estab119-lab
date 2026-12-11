@@ -1,0 +1,22 @@
+name: ESTAB-119 denies non-controller ref (no credential)
+on:
+  push:
+    branches: [lab-merge-lane-negative-smoke]
+    paths: [.github/workflows/estab119-negative-smoke.yml]
+permissions: {}
+jobs:
+  control:
+    name: Confirm fixture reached GitHub Actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: 'test "$GITHUB_REF" = refs/heads/lab-merge-lane-negative-smoke'
+  refused:
+    name: Environment must refuse this branch
+    needs: control
+    if: github.repository_id == '1493084499' && github.event_name == 'push' && github.ref == 'refs/heads/lab-merge-lane-negative-smoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: estab119-merge-lane
+    steps:
+      - run: 'echo "UNEXPECTED: non-controller environment job started"; exit 1'
