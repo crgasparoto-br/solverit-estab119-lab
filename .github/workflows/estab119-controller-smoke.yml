@@ -1,0 +1,18 @@
+name: ESTAB-119 controller smoke (no credential)
+on:
+  push:
+    branches: [lab-merge-lane-controller]
+    paths: [.github/workflows/estab119-controller-smoke.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository_id == '1493084499' && github.event_name == 'push' && github.ref == 'refs/heads/lab-merge-lane-controller'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: estab119-merge-lane
+    steps:
+      - name: Record the admitted ref
+        run: |
+          test "$GITHUB_REPOSITORY" = "crgasparoto-br/solverit-estab119-lab"
+          test "$GITHUB_REF" = "refs/heads/lab-merge-lane-controller"
+          printf 'Controlled environment admitted ref %s at commit %s\n' "$GITHUB_REF" "$GITHUB_SHA"
