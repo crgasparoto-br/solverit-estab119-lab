@@ -1,0 +1,43 @@
+name: ESTAB-119 lab technical evidence
+on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    name: Exact synthetic technical evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Freeze synthetic target identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          repo = "crgasparoto-br/solverit-estab119-lab"
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          pr = event["pull_request"]
+          head, base = pr["head"], pr["base"]
+          assert event["repository"]["full_name"] == repo
+          assert head["repo"]["id"] == base["repo"]["id"] == event["repository"]["id"] == 1493084499
+          assert base["ref"] in {"develop", "main"}
+          assert head["ref"].startswith("fixture/")
+          shas = [head["sha"], base["sha"], os.environ["GITHUB_SHA"]]
+          assert all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in shas)
+          payload = {"schema": 1, "purpose": "synthetic lab input, not certification",
+                     "repo": repo, "repo_id": 1493084499, "pr": pr["number"],
+                     "base_ref": base["ref"], "head": shas[0], "base": shas[1],
+                     "preview": shas[2], "run": int(os.environ["GITHUB_RUN_ID"]),
+                     "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+          Path("technical-identity.json").write_text(json.dumps(payload, sort_keys=True)+"\n")
+          PY
+      - name: Upload synthetic identity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: estab119-lab-technical-identity
+          path: technical-identity.json
+          if-no-files-found: error
+          retention-days: 5
