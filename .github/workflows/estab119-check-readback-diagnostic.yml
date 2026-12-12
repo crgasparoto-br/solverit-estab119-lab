@@ -1,0 +1,84 @@
+name: ESTAB-119 check readback diagnostic
+on:
+  push:
+    branches: [estab119-public-https-probe-v1]
+    paths: [.github/workflows/estab119-check-readback-diagnostic.yml]
+permissions:
+  checks: write
+jobs:
+  observe-failure-only:
+    if: github.repository == 'crgasparoto-br/solverit-estab119-lab' && github.ref == 'refs/heads/estab119-public-https-probe-v1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Classify immediate check readback
+        env:
+          PROBE_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+
+          prefix = "/repos/crgasparoto-br/solverit-estab119-lab/check-runs"
+          name = "ESTAB-119 disposable readback (never required)"
+          head = os.environ["GITHUB_SHA"]
+          run = os.environ["GITHUB_RUN_ID"]
+          assert re.fullmatch(r"[0-9a-f]{40}", head) and run.isdecimal()
+          receipt = {"version": 1, "scope": "synthetic-failure-only", "head": head, "run": run}
+          canonical = lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"))
+          fingerprint = hashlib.sha256(canonical(receipt).encode("ascii")).hexdigest()
+
+          def api(method, id=None, body=None):
+              assert (method == "POST" and id is None) or (method in ("GET","PATCH") and type(id) is int and id > 0)
+              path = prefix if id is None else f"{prefix}/{id}"
+              with_response = http.client.HTTPSConnection("api.github.com", timeout=8)
+              try:
+                  headers = {"Authorization": "Bearer " + os.environ["PROBE_TOKEN"],
+                             "Accept": "application/vnd.github+json",
+                             "User-Agent": "estab119-failure-only",
+                             "Content-Type": "application/json",
+                             "X-GitHub-Api-Version": "2022-11-28"}
+                  with_response.request(method, path, body=None if body is None else canonical(body), headers=headers)
+                  r = with_response.getresponse()
+                  if r.status != (201 if method=="POST" else 200):
+                      raise RuntimeError(f"{method} unexpected HTTP {r.status}")
+                  data = r.read(131073)
+                  assert len(data) <= 131072
+                  return json.loads(data)
+              finally:
+                  with_response.close()
+
+          def differences(observed, expected_id):
+              eq = {"id": type(observed.get("id")) is int and observed["id"] == expected_id,
+                    "app": (observed.get("app") or {}).get("id") == 15368,
+                    "name": observed.get("name") == name, "head": observed.get("head_sha") == head,
+                    "status": observed.get("status") == "completed",
+                    "conclusion": observed.get("conclusion") == "failure",
+                    "external_id": observed.get("external_id") == fingerprint}
+              try:
+                  eq["receipt"] = canonical(json.loads((observed.get("output") or {}).get("text") or "{}")) == canonical(receipt)
+              except (TypeError, ValueError):
+                  eq["receipt"] = False
+              return eq
+
+          created = api("POST", body={"name":name, "head_sha":head, "status":"in_progress"})
+          check_id = created["id"]
+          assert type(check_id) is int and check_id > 0
+          assert (created.get("app") or {}).get("id") == 15368 and created.get("name") == name and created.get("head_sha") == head
+          written = api("PATCH", check_id, {"status":"completed", "conclusion":"failure", "external_id":fingerprint,
+                        "output":{"title":"Synthetic failure-only probe","summary":"Never authorizes a merge.",
+                                  "text":canonical(receipt)}})
+          observed = api("GET", check_id)
+          updates, readback = differences(written, check_id), differences(observed, check_id)
+          print(json.dumps({"check_id":check_id,"update_response":updates,"immediate_get":readback,"scope":"never green, not a required check"}))
+          assert all(updates.values()) and all(readback.values())
+          # Discriminate failure classes, without publishing another state.
+          flags_m = differences({**observed, "external_id":"not-matching"}, check_id)
+          flags_r = differences({**observed, "output":{"text":"{}"}}, check_id)
+          assert [k for k,v in flags_m.items() if not v] == ["external_id"]
+          assert [k for k,v in flags_r.items() if not v] == ["receipt"]
+          PY
