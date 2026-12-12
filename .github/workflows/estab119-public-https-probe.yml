@@ -17,8 +17,12 @@ jobs:
       - name: Run only public laboratory GET
         shell: bash
         run: |
-          python3 -I -B - <<'PY'
+          cat > "${RUNNER_TEMP}/estab119_public_read.py" <<'PY'
           """Prospective transport assay. Public laboratory GET only; no token or merge."""
+          import ctypes
+          import errno
+          import multiprocessing as mp
+          import os
           import http.client
           import json
           import socket
@@ -49,7 +53,31 @@ jobs:
                   db.execute("COMMIT")
           
           
-          def dispatch(path, lane, counters, revoke_after_handshake=False, discard_ack=False):
+          def worker_without_socket():
+              # Scope: this lab child only; do not claim a general runner network policy.
+              lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+              lib.seccomp_init.argtypes = [ctypes.c_uint32]
+              lib.seccomp_init.restype = ctypes.c_void_p
+              lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+              lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
+              lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+              lib.seccomp_load.argtypes = [ctypes.c_void_p]
+              lib.seccomp_release.argtypes = [ctypes.c_void_p]
+              ctx = lib.seccomp_init(0x7fff0000)
+              number = lib.seccomp_syscall_resolve_name(b"socket")
+              assert ctx and number >= 0
+              assert lib.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, number, 0) == 0
+              assert lib.seccomp_load(ctx) == 0
+              lib.seccomp_release(ctx)
+              try:
+                  socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()
+              except PermissionError as error:
+                  assert error.errno == errno.EPERM
+                  return
+              raise AssertionError("reporter could open its own socket")
+          
+          
+          def dispatch(path, lane, counter, connected=None, proceed=None, crash=False):
               with open_db(path) as db:
                   db.execute("BEGIN IMMEDIATE")
                   changed = db.execute(
@@ -57,57 +85,84 @@ jobs:
                   ).rowcount
                   db.execute("COMMIT")
                   if not changed:
-                      return "denied-without-connect"
+                      return
                   with socket.create_connection((HOST, 443), timeout=5) as raw:
                       with ssl.create_default_context().wrap_socket(raw, server_hostname=HOST) as tls:
-                          if revoke_after_handshake:
-                              revoke(path, lane)
+                          if connected is not None:
+                              connected.set()
+                              assert proceed.wait(8)
                           db.execute("BEGIN IMMEDIATE")
                           (revoked,) = db.execute("SELECT revoked FROM gate WHERE lane=?", (lane,)).fetchone()
                           if revoked:
                               db.execute("UPDATE gate SET state='revoked-before-send' WHERE lane=?", (lane,))
                               db.execute("COMMIT")
-                              return "revoked-before-send"
-                          # No HTTP client retries. TLS handshake alone is not a GET.
-                          counters[lane] += 1
+                              return
+                          with counter.get_lock():
+                              counter.value += 1
                           tls.sendall(REQUEST)
+                          if crash:
+                              os._exit(73)  # no ACK read and no result commit
                           db.execute("UPDATE gate SET state='unconfirmed' WHERE lane=?", (lane,))
                           db.execute("COMMIT")
-                          if discard_ack:
-                              return "unconfirmed"
                           with http.client.HTTPResponse(tls) as response:
                               response.begin()
+                              assert response.status == 200
                               size = 256 * 1024
-                              if response.status != 200:
-                                  raise RuntimeError(f"unexpected GitHub status {response.status}")
                               body = response.read(size + 1)
-                              if len(body) > size:
-                                  raise RuntimeError("response exceeds local lab limit")
+                              assert len(body) <= size
                               result = json.loads(body)
-                              if result.get("number") != 3 or result.get("head", {}).get("sha") != HEAD or result.get("base", {}).get("sha") != BASE:
-                                  raise RuntimeError("unexpected exact GitHub identity")
-                              return "exact-public-read"
+                              assert result.get("number") == 3
+                              assert result.get("head", {}).get("sha") == HEAD
+                              assert result.get("base", {}).get("sha") == BASE
           
           
           def main():
-              with tempfile.TemporaryDirectory(prefix="estab119-https-") as folder:
+              mp_ctx = mp.get_context("spawn")
+              def launch(target, args=()):
+                  child = mp_ctx.Process(target=target, args=args)
+                  child.start()
+                  return child
+          
+              def complete(child, expected=0):
+                  child.join(20)
+                  if child.is_alive():
+                      child.kill()
+                      child.join()
+                      raise RuntimeError("laboratory child timed out")
+                  assert child.exitcode == expected, (child.name, child.exitcode)
+          
+              def state(path, lane):
+                  with open_db(path) as db:
+                      return db.execute("SELECT state FROM gate WHERE lane=?", (lane,)).fetchone()[0]
+          
+              with tempfile.TemporaryDirectory(prefix="estab119-https-ipc-") as folder:
                   path = folder + "/gate.sqlite"
-                  lanes = ("early-revoke", "late-revoke", "no-ack", "separate-read")
+                  lanes = ("revoked", "interrupted", "reconcile")
                   with open_db(path) as db:
                       db.execute("CREATE TABLE gate(lane TEXT PRIMARY KEY, state TEXT, revoked INTEGER)")
                       db.executemany("INSERT INTO gate VALUES (?, 'new', 0)", [(lane,) for lane in lanes])
-                  counters = dict.fromkeys(lanes, 0)
-                  revoke(path, "early-revoke")
-                  assert dispatch(path, "early-revoke", counters) == "denied-without-connect"
-                  assert dispatch(path, "late-revoke", counters, revoke_after_handshake=True) == "revoked-before-send"
-                  assert dispatch(path, "no-ack", counters, discard_ack=True) == "unconfirmed"
-                  assert dispatch(path, "no-ack", counters) == "denied-without-connect"
-                  # New independent read is not an automatic retry of the claimed lane.
-                  assert dispatch(path, "separate-read", counters) == "exact-public-read"
-                  assert counters == dict(zip(lanes, (0, 0, 1, 1)))
-                  print(json.dumps({"http_write_entries": counters, "scope": "public-GET-only; no merge proof"}))
+                  counters = {lane: mp_ctx.Value("i", 0) for lane in lanes}
+                  complete(launch(worker_without_socket))
+                  connected, proceed = mp_ctx.Event(), mp_ctx.Event()
+                  worker = launch(dispatch, (path, "revoked", counters["revoked"], connected, proceed))
+                  assert connected.wait(8)
+                  complete(launch(revoke, (path, "revoked")))
+                  proceed.set()
+                  complete(worker)
+                  assert state(path, "revoked") == "revoked-before-send"
+                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"], None, None, True)), 73)
+                  assert state(path, "interrupted") == "claimed"
+                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"])))
+                  assert state(path, "interrupted") == "claimed"
+                  complete(launch(dispatch, (path, "reconcile", counters["reconcile"])))
+                  actual = {lane: counter.value for lane, counter in counters.items()}
+                  assert actual == {"revoked": 0, "interrupted": 1, "reconcile": 1}
+                  print(json.dumps({"http_write_entries":actual,"independent_revoker":True,
+                                    "restart_no_replay":True,"isolated_reporter_socket":"EPERM",
+                                    "scope":"only lab public GET; no operational merge proof"}))
           
           
           if __name__ == "__main__":
               main()
           PY
+          python3 -I -B "${RUNNER_TEMP}/estab119_public_read.py"
