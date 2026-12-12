@@ -1,0 +1,25 @@
+name: ESTAB-119 disposable check proof
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - estab119-proof-v2-red
+      - estab119-proof-v2-revoked
+      - estab119-proof-v2-actor
+      - estab119-proof-v2-valid
+permissions: {}
+jobs:
+  isolated-gate:
+    name: ESTAB-119 V2 disposable mandatory check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Return controlled synthetic check
+        env:
+          PROOF_BASE: ${{ github.base_ref }}
+        run: |
+          case "$PROOF_BASE" in
+            estab119-proof-v2-red) exit 1 ;;
+            estab119-proof-v2-revoked|estab119-proof-v2-actor|estab119-proof-v2-valid) exit 0 ;;
+            *) exit 2 ;;
+          esac
