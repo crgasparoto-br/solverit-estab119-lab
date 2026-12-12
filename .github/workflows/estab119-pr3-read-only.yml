@@ -1,0 +1,139 @@
+name: ESTAB-119 preflight without write access
+on:
+  push:
+    branches: [estab119-lane-preflight-pr3]
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+jobs:
+  preflight:
+    name: ESTAB-119 read-only preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify exact PR and fail-closed native baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY_ID" = 1493084499
+          test "$GITHUB_REF" = refs/heads/estab119-lane-preflight-pr3
+          endpoint="repos/crgasparoto-br/solverit-estab119-lab"
+          head=d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab
+          base=a0818bd9ae0c8348674c4f90d6d4bbd9f122477f
+          preview=5aaafcaade1f2a02807b9275f16b8ca157d9c549
+          gh api "$endpoint/pulls/3" | jq -e --arg head "$head" --arg base "$base" --arg preview "$preview" '.head.sha == $head and .base.sha == $base and .merge_commit_sha == $preview and .base.ref == "estab119-lane-fixture-base" and .head.repo.id == 1493084499 and .base.repo.id == 1493084499 and .state == "open" and .draft == false and .merged == false and .auto_merge == null and .mergeable_state == "blocked"' >/dev/null
+          gh api "$endpoint/git/commits/$preview" | jq -e --arg head "$head" --arg base "$base" '.tree.sha == "fb63af45f3d9d0de160b605e9b1c46fe97d4b154" and [.parents[].sha] == [$base,$head]' >/dev/null
+          gh api "$endpoint/check-runs/150426836212" | jq -e --arg head "$head" '.app.id == 15368 and .name == "ESTAB-119 fixture integrity" and .head_sha == $head and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "$endpoint/actions/runs/48911232563" | jq -e --arg head "$head" '.event == "pull_request" and .head_sha == $head and .run_attempt == 1 and .conclusion == "success"' >/dev/null
+          echo "Exact PR, preview tree and official run confirmed; GitHub state blocked without a merge executor."
+      - name: Exercise both pre-transmission revocation cases with a counting test receiver
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN
+          python3 - <<'PYTHON'
+          """Isolated ESTAB-119 decision harness. No network client or credentials."""
+          import dataclasses
+          import unittest
+          
+          REPO_ID = 1493084499
+          IDENTITY = (REPO_ID, 3, 'estab119-lane-fixture-base',
+                      'd9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab',
+                      'a0818bd9ae0c8348674c4f90d6d4bbd9f122477f',
+                      '5aaafcaade1f2a02807b9275f16b8ca157d9c549')
+          
+          @dataclasses.dataclass(frozen=True)
+          class Snapshot:
+              identity: tuple = IDENTITY
+              independent_decision: bool = True  # Test double, never represents genuine approval.
+              receipt_confirmed: bool = True
+              official_ci: bool = True
+              protections_intact: bool = True
+              revoked: bool = False
+          
+          def eligible(snapshot):
+              return (snapshot.identity == IDENTITY and snapshot.independent_decision is True
+                      and snapshot.receipt_confirmed is True and snapshot.official_ci is True
+                      and snapshot.protections_intact is True and snapshot.revoked is False)
+          
+          class Attempt:
+              """One in-memory test attempt; no claim of durability or distributed ordering."""
+              def __init__(self):
+                  self.closed = False
+          
+              def run(self, read, supply_credential, transmit):
+                  if self.closed:
+                      return 'held'
+                  if not eligible(read()):
+                      return 'denied'
+                  self.closed = True
+                  try:
+                      credential = supply_credential()
+                      if not eligible(read()):
+                          return 'denied'
+                      transmit(credential, IDENTITY)
+                  except (OSError, ValueError):
+                      return 'reconcile'
+                  return 'sent'
+          
+          class Tests(unittest.TestCase):
+              def run_case(self, first, last, *, fail=False):
+                  case = Attempt()
+                  values = iter([first, last])
+                  effects = {'credentials': 0, 'transmissions': []}
+                  def credential():
+                      effects['credentials'] += 1
+                      return object()
+                  def wire(token, identity):
+                      assert token is not None
+                      effects['transmissions'].append(identity)
+                      if fail:
+                          raise OSError('synthetic missing response')
+                  status = case.run(lambda: next(values), credential, wire)
+                  return case, effects, status
+          
+              def test_valid_exact_fixture_once(self):
+                  case, results, status = self.run_case(Snapshot(), Snapshot())
+                  self.assertEqual(status, 'sent')
+                  self.assertEqual(results, {'credentials': 1, 'transmissions': [IDENTITY]})
+                  self.assertEqual(case.run(None, None, None), 'held')
+          
+              def test_revoked_before_mint(self):
+                  _, results, status = self.run_case(Snapshot(revoked=True), Snapshot())
+                  self.assertEqual(status, 'denied')
+                  self.assertEqual(results, {'credentials': 0, 'transmissions': []})
+          
+              def test_revoked_after_mint_before_transmission(self):
+                  _, results, status = self.run_case(Snapshot(), Snapshot(revoked=True))
+                  self.assertEqual(status, 'denied')
+                  self.assertEqual(results, {'credentials': 1, 'transmissions': []})
+          
+              def test_drift_in_exact_identity_blocks(self):
+                  for i in range(len(IDENTITY)):
+                      with self.subTest(field=i):
+                          other = IDENTITY[:i] + (None,) + IDENTITY[i+1:]
+                          _, results, status = self.run_case(Snapshot(), Snapshot(identity=other))
+                          self.assertEqual(status, 'denied')
+                          self.assertFalse(results['transmissions'])
+          
+              def test_green_does_not_replace_decision_receipt_or_protection(self):
+                  for attr in ['independent_decision','receipt_confirmed','protections_intact','official_ci']:
+                      for value in [False, None, "true"]:
+                          with self.subTest(attribute=attr, value=value):
+                              _, results, status = self.run_case(Snapshot(), dataclasses.replace(Snapshot(), **{attr: value}))
+                              self.assertEqual(status, 'denied')
+                              self.assertFalse(results['transmissions'])
+          
+              def test_ambiguous_response_holds_same_attempt_without_a_retry(self):
+                  case, results, status = self.run_case(Snapshot(), Snapshot(), fail=True)
+                  self.assertEqual(status, 'reconcile')
+                  self.assertEqual(case.run(None, None, None), 'held')
+                  self.assertEqual(results['transmissions'], [IDENTITY])
+          
+          if __name__ == '__main__':
+              unittest.main(verbosity=2)
+          PYTHON
