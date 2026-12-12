@@ -1,0 +1,17 @@
+name: ESTAB-119 isolated intentional red gate
+on:
+  push:
+    branches: [estab119-red-gate-candidate-v1]
+    paths: [.github/workflows/estab119-red-gate-fixture.yml]
+permissions: {}
+jobs:
+  expected-red:
+    if: github.repository == 'crgasparoto-br/solverit-estab119-lab' && github.ref == 'refs/heads/estab119-red-gate-candidate-v1'
+    name: ESTAB-119 isolated mandatory red fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Intentionally fail this single synthetic fixture
+        run: |
+          echo "ESTAB119_EXPECTED_RED_TEST_ONLY"
+          exit 1
