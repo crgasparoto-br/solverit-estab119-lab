@@ -1,0 +1,251 @@
+name: ESTAB-119 read-only continuation with retained tag
+on:
+  push:
+    branches: [estab119-cross-runner-disposable-v1]
+    paths: [.github/workflows/estab119-cross-runner-readonly.yml]
+permissions: {}
+concurrency:
+  group: estab119-disposable-cross-runner-v1
+  cancel-in-progress: false
+jobs:
+  primary:
+    if: github.repository == 'crgasparoto-br/solverit-estab119-lab' && github.ref == 'refs/heads/estab119-cross-runner-disposable-v1' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    name: Interrupt one public fixture GET
+    steps:
+      - name: Read the existing immutable tag and interrupt
+        run: |
+          cat > "${RUNNER_TEMP}/estab119-cross-readonly.py" <<'PY'
+          import http.client, json, os, re, socket, ssl, sys
+
+          HOST = "api.github.com"
+          REPO = "crgasparoto-br/solverit-estab119-lab"
+          ROOT = "/repos/" + REPO
+          TAG = "estab119-lab-cross-runner-disposable-v1"
+          REF = "refs/tags/" + TAG
+          TAG_PATH = ROOT + "/git/ref/tags/" + TAG
+          PR_PATH = ROOT + "/pulls/3"
+          HEAD = "d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab"
+          BASE = "a0818bd9ae0c8348674c4f90d6d4bbd9f122477f"
+          PREVIEW = "5aaafcaade1f2a02807b9275f16b8ca157d9c549"
+          SHA = "ba56b31cfdcecaee8e31cf647a65d60aa89ed59f"
+
+          def require(ok, label):
+              if not ok:
+                  raise RuntimeError(label)
+
+          def context():
+              require(os.environ["GITHUB_REPOSITORY"] == REPO and
+                      os.environ["GITHUB_REPOSITORY_ID"] == "1493084499" and
+                      os.environ["GITHUB_REF"] == "refs/heads/estab119-cross-runner-disposable-v1" and
+                      os.environ["GITHUB_EVENT_NAME"] == "push" and
+                      os.environ["GITHUB_RUN_ATTEMPT"] == "1" and
+                      re.fullmatch("[0-9a-f]{40}", SHA), "wrong laboratory identity")
+
+          def read_json(path, expected=200):
+              require(path in {TAG_PATH, PR_PATH}, "unexpected public path")
+              c = http.client.HTTPSConnection(HOST, timeout=12)
+              try:
+                  c.request("GET", path, headers={"User-Agent": "estab119-lab-public-observation", "Accept": "application/vnd.github+json", "Cache-Control": "no-cache"})
+                  r = c.getresponse()
+                  require(r.status == expected, "public read status " + str(r.status))
+                  if expected == 404:
+                      return
+                  body = r.read(1048577)
+                  require(len(body) <= 1048576, "public read too large")
+                  return json.loads(body)
+              finally:
+                  c.close()
+
+          def check_fixture(pr):
+              require(pr["number"] == 3 and pr["state"] == "open" and not pr["merged"] and
+                      pr["base"]["repo"]["id"] == 1493084499 and
+                      pr["head"]["repo"]["id"] == 1493084499 and
+                      pr["head"]["sha"] == HEAD and pr["base"]["sha"] == BASE and
+                      pr["merge_commit_sha"] == PREVIEW, "fixture changed")
+
+          def confirm_tag(value):
+              require(value["ref"] == REF and value["object"]["type"] == "commit" and
+                      value["object"]["sha"] == SHA, "claim identity mismatch")
+
+          def actual_public_send_then_exit():
+              # Sends exactly one fixed, uncredentialed GET. No reads from the TLS channel
+              # after writing the request, and no persisted receipt.
+              require("LAB_GITHUB_TOKEN" not in os.environ, "credential must be absent")
+              req = ("GET " + PR_PATH + " HTTP/1.1\r\nHost: " + HOST +
+                     "\r\nUser-Agent: estab119-lab-synthetic-send\r\nConnection: close\r\n\r\n")
+              with socket.create_connection((HOST, 443), timeout=12) as tcp:
+                  with ssl.create_default_context().wrap_socket(tcp, server_hostname=HOST) as tls:
+                      tls.sendall(req.encode("ascii"))
+                      os.write(1, b"LAB_PUBLIC_SEND_ONE_NO_RESPONSE_READ\n")
+                      os._exit(73)
+
+          def already_claimed():
+              confirm_tag(read_json(TAG_PATH))
+              return True
+
+          def admit_send():
+              require(already_claimed(), "no valid durable claim")
+              path = os.path.join(os.environ["RUNNER_TEMP"], "cross-send-grant")
+              try:
+                  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+              except FileNotFoundError:
+                  return False
+              with os.fdopen(fd) as grant:
+                  require(grant.read(256) == REF + "@" + SHA, "ephemeral grant mismatch")
+              os.unlink(path)
+              return True
+
+          def run(mode):
+              context()
+              require("LAB_GITHUB_TOKEN" not in os.environ, "credential must be absent")
+              require(already_claimed(), "protected fixture tag is unavailable")
+              if mode == "send":
+                  # This continuation is a single, read-only fixture observation. It does
+                  # not create, modify, or recover a real merge attempt.
+                  check_fixture(read_json(PR_PATH))
+                  path = os.path.join(os.environ["RUNNER_TEMP"], "cross-send-grant")
+                  fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                  with os.fdopen(fd, "w") as grant:
+                      grant.write(REF + "@" + SHA)
+                  require(admit_send(), "no fresh local fixture grant")
+                  pid = os.fork()
+                  if pid == 0:
+                      actual_public_send_then_exit()
+                  _, result = os.waitpid(pid, 0)
+                  require(os.waitstatus_to_exitcode(result) == 73, "expected post-send interruption absent")
+                  print("LAB_PRIMARY_EXIT_73_NO_RECEIPT", SHA, flush=True)
+              elif mode == "resume":
+                  require(not admit_send(), "unexpected fresh grant; recovery stops")
+                  print("LAB_RESEND_DENIED_ZERO", SHA, flush=True)
+                  check_fixture(read_json(PR_PATH))
+                  print("LAB_RECONCILIATION_GET_ONE_FIXTURE_ONLY", SHA, flush=True)
+              else:
+                  raise RuntimeError("unknown mode")
+
+          if __name__ == "__main__":
+              run(sys.argv[1])
+          PY
+          python3 "${RUNNER_TEMP}/estab119-cross-readonly.py" send
+  recovery:
+    if: github.repository == 'crgasparoto-br/solverit-estab119-lab' && github.ref == 'refs/heads/estab119-cross-runner-disposable-v1' && github.run_attempt == 1
+    needs: [primary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    name: Deny replay from a fresh runner
+    steps:
+      - name: Observe the same tag with no state carried forward
+        run: |
+          cat > "${RUNNER_TEMP}/estab119-cross-readonly.py" <<'PY'
+          import http.client, json, os, re, socket, ssl, sys
+
+          HOST = "api.github.com"
+          REPO = "crgasparoto-br/solverit-estab119-lab"
+          ROOT = "/repos/" + REPO
+          TAG = "estab119-lab-cross-runner-disposable-v1"
+          REF = "refs/tags/" + TAG
+          TAG_PATH = ROOT + "/git/ref/tags/" + TAG
+          PR_PATH = ROOT + "/pulls/3"
+          HEAD = "d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab"
+          BASE = "a0818bd9ae0c8348674c4f90d6d4bbd9f122477f"
+          PREVIEW = "5aaafcaade1f2a02807b9275f16b8ca157d9c549"
+          SHA = "ba56b31cfdcecaee8e31cf647a65d60aa89ed59f"
+
+          def require(ok, label):
+              if not ok:
+                  raise RuntimeError(label)
+
+          def context():
+              require(os.environ["GITHUB_REPOSITORY"] == REPO and
+                      os.environ["GITHUB_REPOSITORY_ID"] == "1493084499" and
+                      os.environ["GITHUB_REF"] == "refs/heads/estab119-cross-runner-disposable-v1" and
+                      os.environ["GITHUB_EVENT_NAME"] == "push" and
+                      os.environ["GITHUB_RUN_ATTEMPT"] == "1" and
+                      re.fullmatch("[0-9a-f]{40}", SHA), "wrong laboratory identity")
+
+          def read_json(path, expected=200):
+              require(path in {TAG_PATH, PR_PATH}, "unexpected public path")
+              c = http.client.HTTPSConnection(HOST, timeout=12)
+              try:
+                  c.request("GET", path, headers={"User-Agent": "estab119-lab-public-observation", "Accept": "application/vnd.github+json", "Cache-Control": "no-cache"})
+                  r = c.getresponse()
+                  require(r.status == expected, "public read status " + str(r.status))
+                  if expected == 404:
+                      return
+                  body = r.read(1048577)
+                  require(len(body) <= 1048576, "public read too large")
+                  return json.loads(body)
+              finally:
+                  c.close()
+
+          def check_fixture(pr):
+              require(pr["number"] == 3 and pr["state"] == "open" and not pr["merged"] and
+                      pr["base"]["repo"]["id"] == 1493084499 and
+                      pr["head"]["repo"]["id"] == 1493084499 and
+                      pr["head"]["sha"] == HEAD and pr["base"]["sha"] == BASE and
+                      pr["merge_commit_sha"] == PREVIEW, "fixture changed")
+
+          def confirm_tag(value):
+              require(value["ref"] == REF and value["object"]["type"] == "commit" and
+                      value["object"]["sha"] == SHA, "claim identity mismatch")
+
+          def actual_public_send_then_exit():
+              # Sends exactly one fixed, uncredentialed GET. No reads from the TLS channel
+              # after writing the request, and no persisted receipt.
+              require("LAB_GITHUB_TOKEN" not in os.environ, "credential must be absent")
+              req = ("GET " + PR_PATH + " HTTP/1.1\r\nHost: " + HOST +
+                     "\r\nUser-Agent: estab119-lab-synthetic-send\r\nConnection: close\r\n\r\n")
+              with socket.create_connection((HOST, 443), timeout=12) as tcp:
+                  with ssl.create_default_context().wrap_socket(tcp, server_hostname=HOST) as tls:
+                      tls.sendall(req.encode("ascii"))
+                      os.write(1, b"LAB_PUBLIC_SEND_ONE_NO_RESPONSE_READ\n")
+                      os._exit(73)
+
+          def already_claimed():
+              confirm_tag(read_json(TAG_PATH))
+              return True
+
+          def admit_send():
+              require(already_claimed(), "no valid durable claim")
+              path = os.path.join(os.environ["RUNNER_TEMP"], "cross-send-grant")
+              try:
+                  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+              except FileNotFoundError:
+                  return False
+              with os.fdopen(fd) as grant:
+                  require(grant.read(256) == REF + "@" + SHA, "ephemeral grant mismatch")
+              os.unlink(path)
+              return True
+
+          def run(mode):
+              context()
+              require("LAB_GITHUB_TOKEN" not in os.environ, "credential must be absent")
+              require(already_claimed(), "protected fixture tag is unavailable")
+              if mode == "send":
+                  # This continuation is a single, read-only fixture observation. It does
+                  # not create, modify, or recover a real merge attempt.
+                  check_fixture(read_json(PR_PATH))
+                  path = os.path.join(os.environ["RUNNER_TEMP"], "cross-send-grant")
+                  fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                  with os.fdopen(fd, "w") as grant:
+                      grant.write(REF + "@" + SHA)
+                  require(admit_send(), "no fresh local fixture grant")
+                  pid = os.fork()
+                  if pid == 0:
+                      actual_public_send_then_exit()
+                  _, result = os.waitpid(pid, 0)
+                  require(os.waitstatus_to_exitcode(result) == 73, "expected post-send interruption absent")
+                  print("LAB_PRIMARY_EXIT_73_NO_RECEIPT", SHA, flush=True)
+              elif mode == "resume":
+                  require(not admit_send(), "unexpected fresh grant; recovery stops")
+                  print("LAB_RESEND_DENIED_ZERO", SHA, flush=True)
+                  check_fixture(read_json(PR_PATH))
+                  print("LAB_RECONCILIATION_GET_ONE_FIXTURE_ONLY", SHA, flush=True)
+              else:
+                  raise RuntimeError("unknown mode")
+
+          if __name__ == "__main__":
+              run(sys.argv[1])
+          PY
+          python3 "${RUNNER_TEMP}/estab119-cross-readonly.py" resume
