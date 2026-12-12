@@ -1,0 +1,113 @@
+name: ESTAB-119 public HTTPS probe
+on:
+  push:
+    branches: [estab119-public-https-probe-v1]
+    paths: [.github/workflows/estab119-public-https-probe.yml]
+permissions: {}
+concurrency:
+  group: estab119-public-https-probe
+  cancel-in-progress: false
+jobs:
+  public-read-only:
+    if: github.repository == 'crgasparoto-br/solverit-estab119-lab' && github.ref == 'refs/heads/estab119-public-https-probe-v1'
+    name: Public read only (no merge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Run only public laboratory GET
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          """Prospective transport assay. Public laboratory GET only; no token or merge."""
+          import http.client
+          import json
+          import socket
+          import sqlite3
+          import ssl
+          import tempfile
+          
+          HOST = "api.github.com"
+          PATH = "/repos/crgasparoto-br/solverit-estab119-lab/pulls/3"
+          HEAD = "d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab"
+          BASE = "a0818bd9ae0c8348674c4f90d6d4bbd9f122477f"
+          REQUEST = (f"GET {PATH} HTTP/1.1\r\nHost: {HOST}\r\n"
+                     "User-Agent: estab119-public-readonly-probe\r\n"
+                     "Accept: application/vnd.github+json\r\n"
+                     "Connection: close\r\n\r\n").encode("ascii")
+          
+          
+          def open_db(path):
+              db = sqlite3.connect(path, isolation_level=None, timeout=5)
+              db.execute("PRAGMA synchronous=FULL")
+              return db
+          
+          
+          def revoke(path, lane):
+              with open_db(path) as db:
+                  db.execute("BEGIN IMMEDIATE")
+                  db.execute("UPDATE gate SET revoked=1 WHERE lane=?", (lane,))
+                  db.execute("COMMIT")
+          
+          
+          def dispatch(path, lane, counters, revoke_after_handshake=False, discard_ack=False):
+              with open_db(path) as db:
+                  db.execute("BEGIN IMMEDIATE")
+                  changed = db.execute(
+                      "UPDATE gate SET state='claimed' WHERE lane=? AND state='new' AND revoked=0", (lane,)
+                  ).rowcount
+                  db.execute("COMMIT")
+                  if not changed:
+                      return "denied-without-connect"
+                  with socket.create_connection((HOST, 443), timeout=5) as raw:
+                      with ssl.create_default_context().wrap_socket(raw, server_hostname=HOST) as tls:
+                          if revoke_after_handshake:
+                              revoke(path, lane)
+                          db.execute("BEGIN IMMEDIATE")
+                          (revoked,) = db.execute("SELECT revoked FROM gate WHERE lane=?", (lane,)).fetchone()
+                          if revoked:
+                              db.execute("UPDATE gate SET state='revoked-before-send' WHERE lane=?", (lane,))
+                              db.execute("COMMIT")
+                              return "revoked-before-send"
+                          # No HTTP client retries. TLS handshake alone is not a GET.
+                          counters[lane] += 1
+                          tls.sendall(REQUEST)
+                          db.execute("UPDATE gate SET state='unconfirmed' WHERE lane=?", (lane,))
+                          db.execute("COMMIT")
+                          if discard_ack:
+                              return "unconfirmed"
+                          with http.client.HTTPResponse(tls) as response:
+                              response.begin()
+                              size = 256 * 1024
+                              if response.status != 200:
+                                  raise RuntimeError(f"unexpected GitHub status {response.status}")
+                              body = response.read(size + 1)
+                              if len(body) > size:
+                                  raise RuntimeError("response exceeds local lab limit")
+                              result = json.loads(body)
+                              if result.get("number") != 3 or result.get("head", {}).get("sha") != HEAD or result.get("base", {}).get("sha") != BASE:
+                                  raise RuntimeError("unexpected exact GitHub identity")
+                              return "exact-public-read"
+          
+          
+          def main():
+              with tempfile.TemporaryDirectory(prefix="estab119-https-") as folder:
+                  path = folder + "/gate.sqlite"
+                  lanes = ("early-revoke", "late-revoke", "no-ack", "separate-read")
+                  with open_db(path) as db:
+                      db.execute("CREATE TABLE gate(lane TEXT PRIMARY KEY, state TEXT, revoked INTEGER)")
+                      db.executemany("INSERT INTO gate VALUES (?, 'new', 0)", [(lane,) for lane in lanes])
+                  counters = dict.fromkeys(lanes, 0)
+                  revoke(path, "early-revoke")
+                  assert dispatch(path, "early-revoke", counters) == "denied-without-connect"
+                  assert dispatch(path, "late-revoke", counters, revoke_after_handshake=True) == "revoked-before-send"
+                  assert dispatch(path, "no-ack", counters, discard_ack=True) == "unconfirmed"
+                  assert dispatch(path, "no-ack", counters) == "denied-without-connect"
+                  # New independent read is not an automatic retry of the claimed lane.
+                  assert dispatch(path, "separate-read", counters) == "exact-public-read"
+                  assert counters == dict(zip(lanes, (0, 0, 1, 1)))
+                  print(json.dumps({"http_write_entries": counters, "scope": "public-GET-only; no merge proof"}))
+          
+          
+          if __name__ == "__main__":
+              main()
+          PY
