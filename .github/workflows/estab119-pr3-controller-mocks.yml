@@ -45,6 +45,14 @@ jobs:
         run: |
           set -euo pipefail
           ep="repos/crgasparoto-br/solverit-estab119-lab"
-          gh api "$ep/rulesets/29337139" | jq -e '.target == "tag" and .enforcement == "active" and .conditions.ref_name.include == ["refs/tags/estab119-lab-pr3-dispatch-claim-v1"] and .conditions.ref_name.exclude == [] and .bypass_actors == [] and ([.rules[].type] | sort) == ["deletion","update"]'
+          gh api "$ep/rulesets/29337139" > "$RUNNER_TEMP/claim-rules.json"
+          jq '{target,enforcement,include:.conditions.ref_name.include,exclude:.conditions.ref_name.exclude,has_bypass_actors:has("bypass_actors"),rule_types:[.rules[].type]}' "$RUNNER_TEMP/claim-rules.json"
+          jq -e '.target == "tag" and .enforcement == "active" and .conditions.ref_name.include == ["refs/tags/estab119-lab-pr3-dispatch-claim-v1"] and .conditions.ref_name.exclude == [] and .bypass_actors == [] and ([.rules[].type] | sort) == ["deletion","update"]' "$RUNNER_TEMP/claim-rules.json"
+      - name: Confirm historical check job independently of administrative visibility
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ep="repos/crgasparoto-br/solverit-estab119-lab"
           gh api "$ep/actions/runs/48911232563/attempts/1/jobs" | jq -e '.jobs | any(.id == 150426836212 and .run_id == 48911232563 and .name == "ESTAB-119 fixture integrity" and .conclusion == "success")'
           gh api "$ep/commits/d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab/check-runs?filter=latest&check_name=ESTAB-119%20fixture%20integrity&per_page=10" | jq -e '.total_count == 2 and ([.check_runs[] | [.id,.conclusion]] | sort) == [[150425958837,"failure"],[150426836212,"success"]]'
