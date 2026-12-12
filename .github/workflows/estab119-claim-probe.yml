@@ -1,0 +1,116 @@
+name: ESTAB-119 disposable claim probe
+on:
+  push:
+    branches: [estab119-lane-claim-probe-v1]
+permissions: {}
+jobs:
+  inventory:
+    name: ESTAB-119 claim probe origin
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY_ID" = 1493084499
+          test "$GITHUB_REF" = refs/heads/estab119-lane-claim-probe-v1
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+  claim:
+    name: ESTAB-119 one disposable tag
+    needs: inventory
+    if: ${{ github.run_attempt == 2 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify atomic create-only claim and protected retention, never merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY_ID" = 1493084499
+          test "$GITHUB_REF" = refs/heads/estab119-lane-claim-probe-v1
+          test "$GITHUB_RUN_ATTEMPT" = 2
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          python3 - <<'PYTHON'
+          import concurrent.futures
+          import http.client
+          import json
+          import os
+          import threading
+
+          ROOT = "/repos/crgasparoto-br/solverit-estab119-lab/git"
+          TAG = "estab119-lab-claim-probe-v1"
+          REF = "refs/tags/" + TAG
+          PATH = ROOT + "/refs/tags/" + TAG
+          READ = ROOT + "/ref/tags/" + TAG
+          SHA = os.environ["GITHUB_SHA"]
+          HEADERS = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "User-Agent": "ESTAB119-claim-proof",
+              "Content-Type": "application/json",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def request(method, url, body=None):
+              assert (method, url) in {("GET", READ), ("POST", ROOT + "/refs"),
+                                        ("PATCH", PATH), ("DELETE", PATH)}
+              conn = http.client.HTTPSConnection("api.github.com", timeout=10)
+              try:
+                  conn.request(method, url, body=None if body is None else json.dumps(body),
+                               headers=HEADERS)
+                  resp = conn.getresponse()
+                  payload = resp.read(65537)
+                  assert len(payload) <= 65536
+                  return resp.status, json.loads(payload) if payload else {}
+              finally:
+                  conn.close()
+
+          assert request("GET", READ)[0] == 404, "disposable claim already exists; stop"
+          start = threading.Barrier(2, timeout=3)
+
+          def contender():
+              start.wait()
+              return request("POST", ROOT + "/refs", {"ref": REF, "sha": SHA})
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              outcomes = [future.result() for future in [pool.submit(contender), pool.submit(contender)]]
+          statuses = sorted(code for code, _ in outcomes)
+          print(f"Concurrent create statuses: {statuses}")
+          assert statuses in ([201, 409], [201, 422]), "expected exactly one confirmed new claim"
+          ack = next(obj for code, obj in outcomes if code == 201)
+          assert ack.get("ref") == REF and ack.get("object", {}).get("sha") == SHA
+          status, actual = request("GET", READ)
+          assert status == 200 and actual.get("ref") == REF and actual["object"]["sha"] == SHA
+          patch, patch_detail = request("PATCH", PATH, {"sha": "dd100f20d8699179040c839ca0fe94819c45d56e",
+                                                       "force": False})
+          delete, delete_detail = request("DELETE", PATH)
+          print(f"Protected tag write statuses: PATCH={patch} DELETE={delete}")
+          assert patch in (403, 422) and delete in (403, 422), "expected native protections"
+          for obj in (patch_detail, delete_detail):
+              msg = json.dumps(obj, sort_keys=True).lower()
+              assert any(mark in msg for mark in ("rule", "protect", "gh013")), "unclear rule rejection"
+          status, actual = request("GET", READ)
+          assert status == 200 and actual.get("ref") == REF and actual["object"]["sha"] == SHA
+          print("One confirmed creation; same tag survives prohibited update and deletion.")
+          PYTHON
+  retained:
+    name: ESTAB-119 verify claim from fresh runner
+    needs: claim
+    if: ${{ github.run_attempt == 2 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read same claim with an independent job and no write permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/crgasparoto-br/solverit-estab119-lab/git/ref/tags/estab119-lab-claim-probe-v1 \
+            | jq -e --arg sha "$GITHUB_SHA" '.ref == "refs/tags/estab119-lab-claim-probe-v1" and .object.sha == $sha'
