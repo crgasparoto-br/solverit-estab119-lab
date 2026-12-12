@@ -11,11 +11,14 @@ CHECK = 150426836212
 RUN = 48911232563
 CHECK_NAME = "ESTAB-119 fixture integrity"
 CHECK_APP = 15368
+CHECK_SUITE = 132226629399
+CHECK_WORKFLOW = 450570857
+OLDER_CHECK = 150425958837
 
 
 class GitHubPort:
     def __init__(self, *, read_token, write_token, controller_sha, app_id, app_slug,
-                 claim_ruleset, approval_is_current, transport=None):
+                 claim_ruleset, approval_is_current, authority=None, transport=None):
         if not re.fullmatch(r"[a-f0-9]{40}", controller_sha):
             raise ValueError("invalid controller identity")
         if (type(app_id) is not int or app_id <= 0 or type(claim_ruleset) is not int
@@ -28,6 +31,9 @@ class GitHubPort:
         self.app_slug = app_slug
         self.claim_ruleset = claim_ruleset
         self.approval_is_current = approval_is_current
+        self.authority = authority
+        self._claim_verified = False
+        self._attempt_consumed = False
         self.transport = self._http if transport is None else transport
 
     @staticmethod
@@ -86,7 +92,7 @@ class GitHubPort:
     def gates_ok(self):
         # A real approval/receipt verifier and an effective-rule read must be supplied
         # by the protected workflow. The laboratory callback is not a production authority.
-        if self.approval_is_current() is not True:
+        if self.authority is None or self.approval_is_current() is not True:
             return False
         scope = self.get("/installation/repositories?per_page=2", application=True)
         if (scope.get("total_count") != 1
@@ -134,26 +140,63 @@ class GitHubPort:
             return False
         check = self.get(ROOT + "/check-runs/" + str(CHECK))
         run = self.get(ROOT + "/actions/runs/" + str(RUN))
+        jobs = self.get(ROOT + "/actions/runs/" + str(RUN) + "/attempts/1/jobs")
+        matches = [j for j in jobs.get("jobs", []) if j.get("id") == CHECK]
+        latest = self.get(ROOT + "/commits/" + HEAD + "/check-runs?filter=latest&check_name=ESTAB-119%20fixture%20integrity&per_page=10")
+        check_history = {c.get("id"): c for c in latest.get("check_runs", [])}
         return (check.get("name") == CHECK_NAME and check.get("head_sha") == HEAD
                 and check.get("app", {}).get("id") == CHECK_APP
+                and check.get("check_suite", {}).get("id") == CHECK_SUITE
                 and check.get("status") == "completed" and check.get("conclusion") == "success"
                 and run.get("head_sha") == HEAD and run.get("event") == "pull_request"
-                and run.get("run_attempt") == 1 and run.get("conclusion") == "success")
+                and run.get("repository", {}).get("id") == REPOSITORY
+                and run.get("head_repository", {}).get("id") == REPOSITORY
+                and run.get("check_suite_id") == CHECK_SUITE
+                and run.get("workflow_id") == CHECK_WORKFLOW
+                and run.get("path") == ".github/workflows/estab119-lane-fixture.yml"
+                and run.get("run_attempt") == 1 and run.get("conclusion") == "success"
+                and len(matches) == 1 and matches[0].get("run_id") == RUN
+                and matches[0].get("name") == CHECK_NAME and matches[0].get("conclusion") == "success"
+                and latest.get("total_count") == len(check_history)
+                and set(check_history) == {CHECK, OLDER_CHECK}
+                and check_history[CHECK].get("conclusion") == "success"
+                and check_history[OLDER_CHECK].get("conclusion") == "failure"
+                and check_history[OLDER_CHECK].get("completed_at") == "2026-12-12T01:10:22Z"
+                and check_history[CHECK].get("completed_at") == "2026-12-12T01:12:32Z")
 
     def create_immutable_claim(self, ref):
         if ref != CLAIM:
             raise ValueError("unexpected claim ref")
+        if self._claim_verified or self._attempt_consumed or not self.gates_ok():
+            return False
         status, obj = self.transport("POST", ROOT + "/git/refs", self.write_token,
                                      {"ref": CLAIM, "sha": self.sha})
-        if status != 201:
+        if (status != 201 or not isinstance(obj, dict) or obj.get("ref") != CLAIM
+                or obj.get("object", {}).get("sha") != self.sha):
             return False
-        return obj.get("ref") == CLAIM and obj.get("object", {}).get("sha") == self.sha
+        current = self.get(ROOT + "/git/ref/" + CLAIM.removeprefix("refs/"))
+        self._claim_verified = (current.get("ref") == CLAIM
+                                and current.get("object", {}).get("sha") == self.sha
+                                and current.get("object", {}).get("type") == "commit")
+        return self._claim_verified
 
     def merge_once(self, *, pr, head):
         if (pr, head) != (PR, HEAD):
             raise ValueError("unexpected merge target")
-        status, body = self.transport("PUT", ROOT + "/pulls/3/merge", self.write_token,
-                                      {"sha": HEAD, "merge_method": "merge"})
+        if (self.authority is None or not self._claim_verified or self._attempt_consumed
+                or self.authenticate_candidate() != EXPECTED or not self.gates_ok()):
+            raise OSError("no current authorization to transmit")
+
+        # The shared authority must hold its ordering boundary until the actual transport
+        # begins. It must accept/confirm all revocations through that same boundary.
+        # No live authority is installed by publishing this module.
+        with self.authority.authorize_transmission(EXPECTED) as allowed:
+            if (allowed is not True or self._attempt_consumed
+                    or self.approval_is_current() is not True):
+                raise OSError("no current authorization to transmit")
+            self._attempt_consumed = True
+            status, body = self.transport("PUT", ROOT + "/pulls/3/merge", self.write_token,
+                                          {"sha": HEAD, "merge_method": "merge"})
         if status != 200 or body.get("merged") is not True:
             raise OSError("merge outcome requires reconciliation")
 

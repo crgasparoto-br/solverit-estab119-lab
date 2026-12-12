@@ -4,6 +4,8 @@ on:
     branches: [estab119-lane-draft-controller-pr3]
 permissions:
   contents: read
+  actions: read
+  checks: read
 jobs:
   verify:
     name: ESTAB-119 controller mocks and effective rules
@@ -25,9 +27,9 @@ jobs:
           done
           sha256sum -c <<'FILES'
           67d8b83ffbd4888be0eb434940690596d6f34bd52364c7732320d9cded329f95  once.py
-          56a3db074c34fd73cfc3e58d34d80a78202511c57099ba9e9199f93f0631cd4a  github_port.py
+          39b03e822aa4b5adb1b0f668661c09500e2eea838e870a5d15993a752f98ddac  github_port.py
           496a7d2dbed3df416388d35730e88e70a36ea224f2ef24d96ba7a0ab31069b81  test_once.py
-          398b29ba7fd71e2dc7a4a0efde349b70241005ad2259c3b662132a9654b93131  test_github_port.py
+          bf614f9647d80db2cb0b0d6366a9483082fec6b56115458e0d988e22c64c6cfc  test_github_port.py
           FILES
           unset GH_TOKEN GITHUB_TOKEN
           python3 -m unittest discover -p 'test_*.py' -v
@@ -38,3 +40,11 @@ jobs:
           gh api "repos/crgasparoto-br/solverit-estab119-lab/rules/branches/estab119-lane-fixture-base" \
             | jq -e 'sort_by(.ruleset_id, .type) | map([.ruleset_id,.type]) == [[29336927,"update"],[29336937,"deletion"],[29336937,"non_fast_forward"],[29336937,"pull_request"],[29336937,"required_status_checks"]]'
           echo "Exact five active rules on the disposable base were read from GitHub."
+      - name: Confirm historical check identities and claim rules without writing
+        shell: bash
+        run: |
+          set -euo pipefail
+          ep="repos/crgasparoto-br/solverit-estab119-lab"
+          gh api "$ep/rulesets/29337139" | jq -e '.target == "tag" and .enforcement == "active" and .conditions.ref_name.include == ["refs/tags/estab119-lab-pr3-dispatch-claim-v1"] and .conditions.ref_name.exclude == [] and .bypass_actors == [] and ([.rules[].type] | sort) == ["deletion","update"]'
+          gh api "$ep/actions/runs/48911232563/attempts/1/jobs" | jq -e '.jobs | any(.id == 150426836212 and .run_id == 48911232563 and .name == "ESTAB-119 fixture integrity" and .conclusion == "success")'
+          gh api "$ep/commits/d9d85b9e136e7b99b6e5a11d8dfcff460dd2bcab/check-runs?filter=latest&check_name=ESTAB-119%20fixture%20integrity&per_page=10" | jq -e '.total_count == 2 and ([.check_runs[] | [.id,.conclusion]] | sort) == [[150425958837,"failure"],[150426836212,"success"]]'
