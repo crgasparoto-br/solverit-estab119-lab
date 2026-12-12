@@ -1,0 +1,40 @@
+name: ESTAB-119 draft controller read-only tests
+on:
+  push:
+    branches: [estab119-lane-draft-controller-pr3]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ESTAB-119 controller mocks and effective rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Authenticate exact drafts and run only mock tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY_ID" = 1493084499
+          test "$GITHUB_REF" = refs/heads/estab119-lane-draft-controller-pr3
+          temp="$(mktemp -d)"
+          cd "$temp"
+          for f in once.py github_port.py test_once.py test_github_port.py; do
+            gh api "repos/crgasparoto-br/solverit-estab119-lab/contents/lab-dispatch-pr3/$f?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$f"
+          done
+          sha256sum -c <<'FILES'
+          67d8b83ffbd4888be0eb434940690596d6f34bd52364c7732320d9cded329f95  once.py
+          56a3db074c34fd73cfc3e58d34d80a78202511c57099ba9e9199f93f0631cd4a  github_port.py
+          496a7d2dbed3df416388d35730e88e70a36ea224f2ef24d96ba7a0ab31069b81  test_once.py
+          398b29ba7fd71e2dc7a4a0efde349b70241005ad2259c3b662132a9654b93131  test_github_port.py
+          FILES
+          unset GH_TOKEN GITHUB_TOKEN
+          python3 -m unittest discover -p 'test_*.py' -v
+      - name: Authenticate currently effective disposable-branch rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/crgasparoto-br/solverit-estab119-lab/rules/branches/estab119-lane-fixture-base" \
+            | jq -e 'sort_by(.ruleset_id, .type) | map([.ruleset_id,.type]) == [[29336927,"update"],[29336937,"deletion"],[29336937,"non_fast_forward"],[29336937,"pull_request"],[29336937,"required_status_checks"]]'
+          echo "Exact five active rules on the disposable base were read from GitHub."
