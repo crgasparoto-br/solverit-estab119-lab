@@ -27,6 +27,8 @@ jobs:
           import json
           import socket
           import sqlite3
+          import time
+          import hashlib
           import ssl
           import tempfile
           
@@ -77,7 +79,21 @@ jobs:
               raise AssertionError("reporter could open its own socket")
           
           
-          def dispatch(path, lane, counter, connected=None, proceed=None, crash=False):
+          def fixed_observation(packet, trusted_generation, authorized):
+              # Caller cannot choose a method, destination, approval or credential.
+              if authorized is not True or type(packet) is not dict or set(packet) != {"kind", "run", "generation", "decision_digest"}:
+                  return False
+              expected = {
+                  "kind": "observe",
+                  "run": os.environ["GITHUB_RUN_ID"],
+                  "generation": trusted_generation,
+                  "decision_digest": hashlib.sha256((HEAD + BASE).encode("ascii")).hexdigest(),
+              }
+              return type(packet["generation"]) is int and packet == expected
+
+          def dispatch(path, lane, counter, packet, connected=None, proceed=None, crash=False):
+              if not fixed_observation(packet, 1, True):
+                  return
               with open_db(path) as db:
                   db.execute("BEGIN IMMEDIATE")
                   changed = db.execute(
@@ -92,8 +108,10 @@ jobs:
                               connected.set()
                               assert proceed.wait(8)
                           db.execute("BEGIN IMMEDIATE")
-                          (revoked,) = db.execute("SELECT revoked FROM gate WHERE lane=?", (lane,)).fetchone()
-                          if revoked:
+                          generation, revoked, expires = db.execute(
+                              "SELECT generation, revoked, expires FROM gate WHERE lane=?", (lane,)
+                          ).fetchone()
+                          if not fixed_observation(packet, generation, not revoked and time.monotonic() < expires):
                               db.execute("UPDATE gate SET state='revoked-before-send' WHERE lane=?", (lane,))
                               db.execute("COMMIT")
                               return
@@ -137,26 +155,37 @@ jobs:
           
               with tempfile.TemporaryDirectory(prefix="estab119-https-ipc-") as folder:
                   path = folder + "/gate.sqlite"
-                  lanes = ("revoked", "interrupted", "reconcile")
+                  lanes = ("revoked", "interrupted", "reconcile", "foreign", "stale", "expired")
                   with open_db(path) as db:
-                      db.execute("CREATE TABLE gate(lane TEXT PRIMARY KEY, state TEXT, revoked INTEGER)")
-                      db.executemany("INSERT INTO gate VALUES (?, 'new', 0)", [(lane,) for lane in lanes])
+                      db.execute("CREATE TABLE gate(lane TEXT PRIMARY KEY, state TEXT, revoked INTEGER, generation INTEGER, expires REAL)")
+                      db.executemany("INSERT INTO gate VALUES (?, 'new', 0, ?, ?)",
+                                     [(lane, 2 if lane=="stale" else 1,
+                                       time.monotonic() + (-1 if lane=="expired" else 45)) for lane in lanes])
+                  packet = {"kind":"observe","run":os.environ["GITHUB_RUN_ID"],"generation":1,
+                            "decision_digest":hashlib.sha256((HEAD + BASE).encode("ascii")).hexdigest()}
                   counters = {lane: mp_ctx.Value("i", 0) for lane in lanes}
                   complete(launch(worker_without_socket))
                   connected, proceed = mp_ctx.Event(), mp_ctx.Event()
-                  worker = launch(dispatch, (path, "revoked", counters["revoked"], connected, proceed))
+                  worker = launch(dispatch, (path, "revoked", counters["revoked"], packet, connected, proceed))
                   assert connected.wait(8)
                   complete(launch(revoke, (path, "revoked")))
                   proceed.set()
                   complete(worker)
                   assert state(path, "revoked") == "revoked-before-send"
-                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"], None, None, True)), 73)
+                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"], packet, None, None, True)), 73)
                   assert state(path, "interrupted") == "claimed"
-                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"])))
+                  complete(launch(dispatch, (path, "interrupted", counters["interrupted"], packet)))
                   assert state(path, "interrupted") == "claimed"
-                  complete(launch(dispatch, (path, "reconcile", counters["reconcile"])))
+
+                  complete(launch(dispatch, (path, "foreign", counters["foreign"], {**packet, "method":"PUT"})))
+                  assert state(path, "foreign") == "new"
+                  complete(launch(dispatch, (path, "stale", counters["stale"], packet)))
+                  assert state(path, "stale") == "revoked-before-send"
+                  complete(launch(dispatch, (path, "expired", counters["expired"], packet)))
+                  assert state(path, "expired") == "revoked-before-send"
+                  complete(launch(dispatch, (path, "reconcile", counters["reconcile"], packet)))
                   actual = {lane: counter.value for lane, counter in counters.items()}
-                  assert actual == {"revoked": 0, "interrupted": 1, "reconcile": 1}
+                  assert actual == {"revoked": 0, "interrupted": 1, "reconcile": 1, "foreign": 0, "stale": 0, "expired": 0}
                   print(json.dumps({"http_write_entries":actual,"independent_revoker":True,
                                     "restart_no_replay":True,"isolated_reporter_socket":"EPERM",
                                     "scope":"only lab public GET; no operational merge proof"}))
